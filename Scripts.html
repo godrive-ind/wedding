@@ -1,0 +1,613 @@
+<script>
+/* ========================================================================
+   Wedding Planner - frontend
+   Field names below are taken verbatim from the backend contracts in
+   ApiController.gs / BudgetService.gs / TransactionService.gs / PlanningService.gs.
+   Do not rename a field here without renaming it in the matching .gs file too.
+   ======================================================================== */
+var state = { enums: null, budgetItemEvents: [], dashboard: null, budgetItems: [], transactions: [], plannings: [], loaded: false };
+var currentTab = 'dashboard';
+var txFilter = 'Semua';
+var budgetFilter = 'Lamaran';
+
+/* ---------- small helpers ---------- */
+function toLocalDate(v) {
+  if (v instanceof Date) return v;
+  var m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(v));
+  return m ? new Date(+m[1], +m[2] - 1, +m[3]) : new Date(v);
+}
+function fmtIDR(n) { n = Number(n) || 0; return 'Rp ' + n.toLocaleString('id-ID'); }
+function fmtDate(v) {
+  if (!v) return '-';
+  var d = toLocalDate(v);
+  if (isNaN(d.getTime())) return String(v);
+  return d.toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' });
+}
+function toDateInputValue(v) {
+  if (!v) return '';
+  var d = toLocalDate(v);
+  if (isNaN(d.getTime())) return '';
+  var m = (d.getMonth() + 1 < 10 ? '0' : '') + (d.getMonth() + 1);
+  var day = (d.getDate() < 10 ? '0' : '') + d.getDate();
+  return d.getFullYear() + '-' + m + '-' + day;
+}
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]; }); }
+
+/* ---------- google.script.run wrapper (Promise-based) ---------- */
+var appPin = '';
+try { appPin = localStorage.getItem('appPin') || ''; } catch (e) {}
+var pinWait = null;
+function askPin(message) {
+  if (pinWait) return pinWait;
+  pinWait = new Promise(function (done) {
+    var box = document.createElement('div');
+    box.style.cssText = 'position:fixed;inset:0;z-index:100;background:var(--bg);display:flex;align-items:center;justify-content:center;padding:24px';
+    box.innerHTML = '<div class="panel" style="width:100%;max-width:340px"><div class="field"><label>' + esc(message) + '</label><input type="password" autocomplete="current-password"></div><button class="btn">Buka</button></div>';
+    document.body.appendChild(box);
+    var input = box.querySelector('input');
+    function submit() {
+      if (!input.value) return;
+      appPin = input.value.trim();
+      try { localStorage.setItem('appPin', appPin); } catch (e) {}
+      box.remove(); pinWait = null; done();
+    }
+    box.querySelector('button').onclick = submit;
+    input.onkeydown = function (e) { if (e.key === 'Enter') submit(); };
+  });
+  return pinWait;
+}
+function api(fnName, arg) {
+  return new Promise(function (resolve, reject) {
+    var sent = appPin;
+    google.script.run
+      .withSuccessHandler(function (r) {
+        if (r && r.ok) return resolve(r.data);
+        var err = (r && r.error) || {};
+        if (err.code !== 'PIN') return reject(err.message || 'Terjadi kesalahan tidak dikenal.');
+        var retry = function () { api(fnName, arg).then(resolve, reject); };
+        if (sent !== appPin) return retry();
+        askPin(err.message).then(retry);
+      })
+      .withFailureHandler(function (e) { reject((e && e.message) || String(e)); })
+      .apiCall(sent, fnName, arg);
+  });
+}
+
+/* ---------- toast ---------- */
+function toast(msg, isError) {
+  var wrap = document.getElementById('toastWrap');
+  var el = document.createElement('div');
+  el.className = 'toast' + (isError ? ' error' : '');
+  el.textContent = msg;
+  wrap.appendChild(el);
+  requestAnimationFrame(function () { el.classList.add('show'); });
+  setTimeout(function () { el.classList.remove('show'); setTimeout(function () { el.remove(); }, 250); }, 2600);
+}
+
+/* ---------- init / load ---------- */
+function init() {
+  setLoading(true);
+  api('apiGetBootstrap', null).then(function (data) {
+    state.enums = data.enums;
+    state.budgetItemEvents = data.budgetItemEvents;
+    state.archiveReady = !!data.archiveReady;
+    state.schema = data.schema || { method: false, stage: {} };
+    state.dashboard = data.dashboard;
+    state.budgetItems = data.budgetItems;
+    state.transactions = data.transactions;
+    state.plannings = data.plannings;
+    state.loaded = true;
+    setLoading(false);
+    renderAll();
+    if (typeof loadExtras === 'function') loadExtras();
+  }).catch(function (err) {
+    setLoading(false);
+    showFatalError(err);
+  });
+}
+function setLoading(on) {
+  document.getElementById('loadingBox').style.display = on ? 'block' : 'none';
+  document.getElementById('appBody').style.display = on ? 'none' : 'block';
+}
+function showFatalError(err) {
+  document.getElementById('appBody').style.display = 'block';
+  document.getElementById('appBody').innerHTML =
+    '<div class="panel error-box"><strong>Gagal memuat aplikasi</strong><br>' + esc(err) +
+    '<div style="margin-top:12px"><button class="btn" onclick="init()">Coba lagi</button></div></div>';
+}
+
+/* ---------- tabs ---------- */
+function switchTab(name) {
+  currentTab = name;
+  ['dashboard', 'transaksi', 'budget', 'planning', 'more'].forEach(function (t) {
+    document.getElementById('tab-' + t).style.display = (t === name) ? 'block' : 'none';
+    document.getElementById('nav-' + t).classList.toggle('active', t === name);
+  });
+  window.scrollTo(0, 0);
+}
+function renderAll() { renderDashboard(); renderTransaksi(); renderBudget(); renderPlanning(); }
+
+/* ---------- icons (inline SVG, tanpa dependensi font eksternal) ---------- */
+var IC = {
+  dash: '<path d="M4 4h7v7H4zM13 4h7v4h-7zM13 11h7v9h-7zM4 14h7v6H4z"/>',
+  tx: '<rect x="3" y="6" width="18" height="12" rx="3"/><path d="M3 10h18"/>',
+  bud: '<path d="M6 3h12v18l-3-2-3 2-3-2-3 2z"/><path d="M9 8h6M9 12h6"/>',
+  plan: '<rect x="4" y="5" width="16" height="15" rx="3"/><path d="M4 10h16M9 3v4M15 3v4"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  trash: '<path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"/>',
+  undo: '<path d="M9 7L4 12l5 5M4 12h10a6 6 0 010 8"/>',
+  heart: '<path d="M12 20s-7-4.5-7-10a4 4 0 017-2.5A4 4 0 0119 10c0 5.5-7 10-7 10z"/>',
+  up: '<path d="M12 19V5M6 11l6-6 6 6"/>',
+  down: '<path d="M12 5v14M6 13l6 6 6-6"/>'
+};
+function ic(n, s) { return '<svg class="svg" width="' + (s || 20) + '" height="' + (s || 20) + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' + IC[n] + '</svg>'; }
+function paintIcons() {
+  document.querySelectorAll('[data-ic]').forEach(function (el) { el.innerHTML = ic(el.getAttribute('data-ic'), Number(el.getAttribute('data-size')) || 20); });
+  document.getElementById('hdrHeart').innerHTML = ic('heart', 22);
+}
+var showArchived = false;
+
+/* ======================= DASHBOARD ======================= */
+/* Total biaya, lalu rincian terpisah per acara (dihitung dari item budget). */
+function billSummary(d) {
+  function line(label, value) { return '<div style="display:flex;justify-content:space-between;gap:12px;margin-top:8px;font-size:13px"><span style="color:var(--muted)">' + label + '</span><b>' + fmtIDR(value) + '</b></div>'; }
+  function card(title, total, paid, remaining, extra, alt) {
+    return '<div class="stat' + (alt ? ' alt' : '') + '" style="margin-top:10px"><div class="label">' + title + '</div><div class="value" style="font-size:24px">' + fmtIDR(total) + '</div>' +
+      line('Sudah dibayar', paid) + line('Sisa tagihan', remaining) + (extra || '') + '</div>';
+  }
+  return card('Total biaya (Lamaran + Nikah 1 Lokasi)', d.totalCommitment, d.totalPaid, d.remainingBills, line('Kekurangan dana', d.fundingGap), true) +
+    [['Lamaran', 'Total biaya Lamaran'], ['Nikah 1 Lokasi', 'Total biaya Nikah 1 Lokasi']].map(function (e) {
+      var t = 0, p = 0, r = 0;
+      (state.budgetItems || []).forEach(function (i) { if (i.event === e[0]) { t += i.commitment; p += i.paid; r += i.remaining; } });
+      return card(e[1], t, p, r);
+    }).join('');
+}
+function renderDashboard() {
+  var d = state.dashboard || {};
+  var el = document.getElementById('tab-dashboard');
+  var statusOk = /KURANG/i.test(d.fundingStatus || '') === false;
+  var pct = d.totalCommitment > 0 ? Math.min(100, Math.round((d.totalPaid / d.totalCommitment) * 100)) : 0;
+  el.innerHTML =
+    '<div class="panel"><div class="stat label" style="background:none;border:0;box-shadow:none;padding:0"><div class="label">Saldo tabungan bersama</div></div>' +
+    '<div class="big" style="font-size:30px;font-weight:800;letter-spacing:-.03em;color:var(--ink);margin-top:6px">' + esc(fmtIDR(d.sharedBalance)) + '</div>' +
+    '<div class="prog"><b style="width:' + pct + '%"></b></div>' +
+    '<div class="muted-small" style="margin-top:6px">' + pct + '% komitmen biaya sudah dibayar</div>' +
+    '<div class="status-banner ' + (statusOk ? 'ok' : 'warn') + '"><span class="dot" style="background:currentColor"></span>' + esc(d.fundingStatus || '-') + '</div></div>' +
+    '<h2 class="section-title">Kalender</h2><div id="calBox"></div>' +
+    '<h2 class="section-title">Tabungan &amp; komitmen</h2><div class="grid2">' +
+    stat('Total tabungan masuk', fmtIDR(d.totalSavings)) + stat('Total sudah dibayar', fmtIDR(d.totalPaid)) +
+    stat('Tabungan Pria', fmtIDR(d.maleSavings)) + stat('Tabungan Wanita', fmtIDR(d.femaleSavings)) + '</div>' +
+    '<h2 class="section-title">Tagihan</h2>' + billSummary(d) +
+    '<div id="exBox"></div><div style="margin-top:16px"><button class="btn secondary" onclick="refreshDashboard()">Segarkan data</button></div>';
+  renderCalendar();
+  if (typeof renderExtrasPanel === 'function') renderExtrasPanel();
+}
+function stat(label, value, alt) {
+  return '<div class="stat' + (alt ? ' alt' : '') + '"><div class="label">' + esc(label) + '</div><div class="value">' + esc(value) + '</div></div>';
+}
+function refreshDashboard() {
+  api('apiGetDashboard', null).then(function (d) { state.dashboard = d; renderDashboard(); toast('Dashboard diperbarui.'); })
+    .catch(function (e) { toast(e, true); });
+}
+
+/* ======================= KALENDER ======================= */
+var calMonth = null, calDay = null;
+var MON3 = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+var MONFULL = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
+function pad2(n) { return (n < 10 ? '0' : '') + n; }
+function ymd(d) { return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()); }
+function dkey(v) { if (!v) return ''; var d = toLocalDate(v); return isNaN(d.getTime()) ? '' : ymd(d); }
+function calEvents() {
+  var m = {};
+  function slot(k) { return m[k] || (m[k] = { plan: [], tx: [] }); }
+  state.plannings.forEach(function (p) { var k = dkey(p.date); if (k) slot(k).plan.push(p); });
+  state.transactions.forEach(function (t) { var k = dkey(t.date); if (k && !t.archived) slot(k).tx.push(t); });
+  return m;
+}
+function calMonthList(ev) {
+  var now = new Date(), base = now.getFullYear() * 12 + now.getMonth(), lo = base - 3, hi = base + 18;
+  Object.keys(ev).forEach(function (k) { var n = Number(k.substr(0, 4)) * 12 + Number(k.substr(5, 2)) - 1; if (n < lo) lo = n; if (n > hi) hi = n; });
+  var out = []; for (var n = lo; n <= hi; n++) out.push(Math.floor(n / 12) + '-' + pad2(n % 12 + 1));
+  return out;
+}
+function setCalMonth(m) { calMonth = m; calDay = null; renderCalendar(); }
+function setCalDay(d) { calDay = (calDay === d) ? null : d; renderCalendar(); }
+function renderCalendar() {
+  var box = document.getElementById('calBox'); if (!box) return;
+  var ev = calEvents(), months = calMonthList(ev), today = ymd(new Date());
+  if (!calMonth) calMonth = today.substring(0, 7);
+  var y = Number(calMonth.substr(0, 4)), mo = Number(calMonth.substr(5, 2));
+  var chips = months.map(function (m) { return '<button id="cm-' + m + '" class="' + (m === calMonth ? 'active' : '') + '" onclick="setCalMonth(\'' + m + '\')">' + MON3[Number(m.substr(5, 2)) - 1] + ' ' + m.substr(0, 4) + '</button>'; }).join('');
+  var first = (new Date(y, mo - 1, 1).getDay() + 6) % 7, days = new Date(y, mo, 0).getDate();
+  var cells = ''; for (var i = 0; i < first; i++) cells += '<div></div>';
+  var nPlan = 0, sIn = 0, sOut = 0, monthPlans = [];
+  for (var d = 1; d <= days; d++) {
+    var key = calMonth + '-' + pad2(d), e = ev[key];
+    if (e) { nPlan += e.plan.length; monthPlans = monthPlans.concat(e.plan); e.tx.forEach(function (t) { if (t.type === 'Setoran') sIn += t.amount; else sOut += t.amount; }); }
+    cells += '<button class="cal-day' + (key === today ? ' today' : '') + (key === calDay ? ' sel' : '') + '" onclick="setCalDay(\'' + key + '\')">' + d +
+      '<span class="cal-dots">' + (e && e.plan.length ? '<i class="p"></i>' : '') + (e && e.tx.length ? '<i class="t"></i>' : '') + '</span></button>';
+  }
+  var detail;
+  if (calDay && ev[calDay]) {
+    detail = '<div class="muted-small" style="margin:12px 2px 0;font-weight:700">' + fmtDate(calDay) + '</div>' + ev[calDay].plan.map(calPlanRow).join('') + ev[calDay].tx.map(calTxRow).join('');
+  } else if (calDay) {
+    detail = '<div class="empty" style="padding:16px">Tidak ada agenda atau transaksi pada ' + fmtDate(calDay) + '.</div>';
+  } else {
+    monthPlans.sort(function (a, b) { return dkey(a.date) < dkey(b.date) ? -1 : 1; });
+    detail = '<div class="muted-small" style="margin:12px 2px 0;font-weight:700">Agenda ' + MONFULL[mo - 1] + ' ' + y + '</div>' +
+      (monthPlans.length ? monthPlans.map(calPlanRow).join('') : '<div class="empty" style="padding:16px">Belum ada agenda bulan ini.</div>');
+  }
+  box.innerHTML = '<div class="segmented cal-months">' + chips + '</div>' +
+    '<div class="panel" style="margin-top:12px"><div class="muted-small" style="font-weight:700;margin-bottom:10px">' + MONFULL[mo - 1] + ' ' + y + ' · ' + nPlan + ' agenda · +' + fmtIDR(sIn) + ' · -' + fmtIDR(sOut) + '</div>' +
+    '<div class="cal-grid">' + ['Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab', 'Min'].map(function (h) { return '<div class="cal-dow">' + h + '</div>'; }).join('') + cells + '</div>' +
+    '<div class="muted-small" style="margin-top:10px"><i class="cal-key p"></i> agenda &nbsp; <i class="cal-key t"></i> transaksi</div></div>' + detail;
+  var act = document.getElementById('cm-' + calMonth);
+  if (act && act.scrollIntoView) act.scrollIntoView({ block: 'nearest', inline: 'center' });
+}
+function calPlanRow(p) {
+  return '<div class="row" onclick="openPlanningForm(\'' + p.agendaId + '\')"><div class="tile">' + ic('plan') + '</div><div class="li-main"><div class="li-title">' + esc(p.detail) + '</div>' +
+    '<div class="li-sub"><span class="badge status">' + esc(p.status) + '</span>' + esc(p.type) + ' · ' + fmtDate(p.date) + '</div></div>' + '<div class="li-amount">' + (p.estimate ? fmtIDR(p.estimate) : '') + '</div></div>';
+}
+function calTxRow(t) {
+  var inc = t.type === 'Setoran';
+  return '<div class="row" onclick="openTransactionForm(\'' + t.transactionId + '\')"><div class="tile ' + (inc ? '' : 'out') + '">' + ic(inc ? 'down' : 'up') + '</div><div class="li-main"><div class="li-title">' + esc(t.description || t.category) + '</div>' +
+    '<div class="li-sub">' + esc(t.type) + ' · ' + esc(t.account) + '</div></div><div class="li-amount ' + (inc ? 'pos' : 'neg') + '">' + (inc ? '+' : '-') + fmtIDR(t.amount) + '</div></div>';
+}
+
+/* ======================= TRANSAKSI ======================= */
+function renderTransaksi() {
+  var el = document.getElementById('tab-transaksi');
+  var nArch = state.transactions.filter(function (t) { return t.archived; }).length;
+  var list = state.transactions.filter(function (t) { return (txFilter === 'Semua' || t.type === txFilter) && (showArchived || !t.archived); });
+  var rows = list.map(function (t) {
+    var inc = t.type === 'Setoran';
+    var amt = t.archived ? '<s>' + fmtIDR(t.archivedAmount) + '</s>' : (inc ? '+' : '-') + fmtIDR(t.amount);
+    var act = t.archived
+      ? '<button class="iconbtn" title="Pulihkan" onclick="event.stopPropagation();restoreTx(\'' + t.transactionId + '\')">' + ic('undo', 16) + '</button>'
+      : '<button class="iconbtn danger" title="Hapus (arsip)" onclick="event.stopPropagation();askArchiveTx(\'' + t.transactionId + '\')">' + ic('trash', 16) + '</button>';
+    return '<div class="row' + (t.archived ? ' arch' : '') + '" onclick="' + (t.archived ? '' : 'openTransactionForm(\'' + t.transactionId + '\')') + '">' +
+      '<div class="tile ' + (inc ? '' : 'out') + '">' + ic(inc ? 'down' : 'up') + '</div>' +
+      '<div class="li-main"><div class="li-title">' + esc(t.description || t.category) + '</div>' +
+      '<div class="li-sub"><span class="badge ' + (inc ? 'setoran' : 'pengeluaran') + '">' + esc(t.type) + '</span>' + (t.archived ? '<span class="badge arsip">Diarsipkan</span>' : '') + esc(t.account) + ' · ' + fmtDate(t.date) + (t.method ? ' · ' + esc(t.method) : '') + (t.itemId ? ' · ' + esc(t.itemId) : '') + '</div></div>' +
+      '<div class="li-amount ' + (inc ? 'pos' : 'neg') + '">' + amt + '</div>' + act + '</div>';
+  }).join('');
+  el.innerHTML =
+    '<div class="segmented" style="margin-top:14px">' +
+    ['Semua', 'Setoran', 'Pengeluaran'].map(function (f) { return '<button class="' + (txFilter === f ? 'active' : '') + '" onclick="setTxFilter(\'' + f + '\')">' + f + '</button>'; }).join('') +
+    (nArch ? '<button class="' + (showArchived ? 'active' : '') + '" onclick="toggleArchived()">Arsip (' + nArch + ')</button>' : '') +
+    '</div>' + (rows || '<div class="panel empty">Belum ada transaksi. Ketuk + untuk menambah.</div>');
+}
+function setTxFilter(f) { txFilter = f; renderTransaksi(); }
+function toggleArchived() { showArchived = !showArchived; renderTransaksi(); }
+
+/* ======================= BUDGET ======================= */
+/* Tombol pembuka link dari kolom Vendor / Penerima (atau Catatan). */
+var LINK_RE = /(https?:\/\/|www\.)[^\s"'<>]+/i;
+function itemLink(i) {
+  var m = String(i.vendor || '').match(LINK_RE) || String(i.notes || '').match(LINK_RE);
+  if (!m) return '';
+  var url = m[0].replace(/[.,;)\]]+$/, '');
+  if (!/^https?:/i.test(url)) url = 'https://' + url;
+  var label = /shp\.ee|shopee/i.test(url) ? 'Buka di Shopee' : /tokopedia/i.test(url) ? 'Buka di Tokopedia' : /instagram/i.test(url) ? 'Buka Instagram' : /wa\.me|whatsapp/i.test(url) ? 'Chat WhatsApp' : 'Buka link';
+  return '<a class="btn secondary" style="display:inline-block;margin-top:10px;padding:9px 14px;font-size:13px;font-weight:700;text-decoration:none;border:1px solid var(--line);border-radius:12px;color:var(--primary)" href="' + esc(url) + '" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">' + label + ' ↗</a>';
+}
+function renderBudget() {
+  var el = document.getElementById('tab-budget');
+  var items = state.budgetItems.filter(function (i) { return i.event === budgetFilter; });
+  var rows = items.map(function (i) {
+    var pct = i.commitment > 0 ? Math.min(100, Math.round((i.paid / i.commitment) * 100)) : 0;
+    return '<div class="row" style="align-items:flex-start" onclick="openBudgetForm(\'' + i.itemId + '\',\'' + i.event + '\')">' +
+      '<div class="tile gold">' + ic('bud') + '</div>' +
+      '<div class="li-main"><div class="li-title">' + esc(i.name) + '</div>' +
+      '<div class="li-sub"><span class="badge status">' + esc(i.status || '-') + '</span>' + (i.stage ? '<span class="badge arsip">' + esc(i.stage) + '</span>' : '') + esc(i.itemId) + '</div>' +
+      '<div class="prog"><b style="width:' + pct + '%"></b></div>' +
+      '<div class="li-sub" style="margin-top:6px">Komitmen ' + fmtIDR(i.commitment) + ' · Kurang ' + fmtIDR(i.remaining) + '</div>' + itemLink(i) + '</div></div>';
+  }).join('');
+  el.innerHTML =
+    '<div class="segmented" style="margin-top:14px">' +
+    state.budgetItemEvents.map(function (f) { return '<button class="' + (budgetFilter === f ? 'active' : '') + '" onclick="setBudgetFilter(\'' + f + '\')">' + f + '</button>'; }).join('') +
+    '</div>' + (rows || '<div class="panel empty">Belum ada item untuk acara ini.</div>');
+}
+function setBudgetFilter(f) { budgetFilter = f; renderBudget(); }
+
+/* ======================= PLANNING ======================= */
+function renderPlanning() {
+  var el = document.getElementById('tab-planning');
+  var list = state.plannings.slice().sort(function (a, b) { return new Date(a.date) - new Date(b.date); });
+  var rows = list.map(function (p) {
+    return '<div class="row" onclick="openPlanningForm(\'' + p.agendaId + '\')">' +
+      '<div class="tile">' + ic('plan') + '</div>' +
+      '<div class="li-main"><div class="li-title">' + esc(p.detail) + '</div>' +
+      '<div class="li-sub"><span class="badge status">' + esc(p.status) + '</span>' + esc(p.type) + ' · ' + fmtDate(p.date) + '</div></div>' +
+      '<div class="li-amount">' + (p.estimate ? fmtIDR(p.estimate) : '') + '</div>' +
+      '<button class="iconbtn danger" title="Hapus" onclick="event.stopPropagation();askDeletePlan(\'' + p.agendaId + '\')">' + ic('trash', 16) + '</button></div>';
+  }).join('');
+  el.innerHTML = (rows || '<div class="panel empty">Belum ada agenda. Ketuk + untuk menambah.</div>');
+}
+
+/* ======================= EKSTRA ITEM: bayar, salin, pindah ======================= */
+function itemExtras(it) {
+  if (!it) return '';
+  var others = state.budgetItemEvents.filter(function (v) { return v !== it.event; });
+  var pays = state.transactions.filter(function (t) { return t.itemId === it.itemId && !t.archived; });
+  var a = '\'' + it.itemId + '\',\'' + it.event + '\'';
+  return '<div class="panel" style="margin:0 0 12px"><div class="muted-small" style="font-weight:700;text-transform:uppercase;letter-spacing:.05em">Pembayaran item ini</div>' +
+    (pays.length ? pays.map(function (t) { return '<div class="li-sub" style="justify-content:space-between;margin-top:8px"><span>' + fmtDate(t.date) + ' · ' + esc(t.category) + '</span><b>' + fmtIDR(t.amount) + '</b></div>'; }).join('') : '<div class="muted-small" style="margin-top:6px">Belum ada pembayaran tercatat.</div>') +
+    '<button class="btn" style="margin-top:12px" onclick="closeModal();openTransactionForm(null,{itemId:\'' + it.itemId + '\',event:\'' + it.event + '\'})">Catat pembayaran</button></div>' +
+    '<div class="btnrow" style="margin-bottom:10px;flex-wrap:wrap"><button class="btn secondary" style="flex:1" onclick="copyItem(' + a + ',\'' + it.event + '\')">Salin item</button>' +
+    others.map(function (o) { return '<button class="btn secondary" style="flex:1" onclick="copyItem(' + a + ',\'' + o + '\')">Salin ke ' + esc(o) + '</button><button class="btn secondary" style="flex:1" onclick="askMoveItem(' + a + ',\'' + o + '\')">Pindah ke ' + esc(o) + '</button>'; }).join('') + '</div>';
+}
+function reloadItems() {
+  return Promise.all([api('apiGetBudgetItems', null), api('apiGetDashboard', null)]).then(function (r) { state.budgetItems = r[0]; state.dashboard = r[1]; });
+}
+function copyItem(id, ev, to) { closeModal(); budgetFilter = to; runAction('apiCopyBudgetItem', { itemId: id, event: ev, toEvent: to }, 'Item disalin ke ' + to + '.', reloadItems); }
+function askMoveItem(id, ev, to) {
+  closeModal();
+  confirmSheet('Pindahkan item?', 'Item dipindah ke ' + to + ' dan mendapat Item ID baru. Hanya berhasil bila belum ada pembayaran atau transaksi terkait.', 'Pindahkan',
+    function () { budgetFilter = to; runAction('apiMoveBudgetItem', { itemId: id, event: ev, toEvent: to }, 'Item dipindahkan ke ' + to + '.', reloadItems); });
+}
+
+function methodField(ex) {
+  if (!state.schema || !state.schema.method) return '';
+  return '<div class="field"><label>Metode pembayaran</label><select id="f-method"><option value="">(tidak dicatat)</option>' +
+    state.enums.paymentMethod.map(function (m) { return '<option value="' + m + '"' + (ex && ex.method === m ? ' selected' : '') + '>' + m + '</option>'; }).join('') + '</select></div>';
+}
+function stageField(ex, defEvent) {
+  var ev = ex ? ex.event : defEvent;
+  if (!state.schema || !state.schema.stage || !state.schema.stage[ev]) return '';
+  return '<div class="field"><label>Tahap (booking / dibeli)</label><select id="f-stage"><option value="">(belum diatur)</option>' +
+    state.enums.itemStage.map(function (s) { return '<option value="' + s + '"' + (ex && ex.stage === s ? ' selected' : '') + '>' + s + '</option>'; }).join('') + '</select></div>';
+}
+
+/* ======================= HAPUS / ARSIP ======================= */
+function confirmSheet(title, msg, label, fn) {
+  openModal(title, '<p style="font-size:14px;line-height:1.6;color:var(--muted);margin:0 0 16px">' + msg + '</p>' +
+    '<div class="btnrow"><button class="btn secondary" onclick="closeModal()">Batal</button><button class="btn danger" id="btnConfirm">' + label + '</button></div>');
+  document.getElementById('btnConfirm').onclick = function () { this.disabled = true; fn(); };
+}
+function runAction(fn, payload, okMsg, reload) {
+  api(fn, payload).then(reload).then(function () { closeModal(); renderAll(); toast(okMsg); })
+    .catch(function (e) { closeModal(); toast(e, true); });
+}
+function reloadTx() {
+  return Promise.all([api('apiGetTransactions', { limit: 300 }), api('apiGetDashboard', null), api('apiGetBudgetItems', null)])
+    .then(function (r) { state.transactions = r[0]; state.dashboard = r[1]; state.budgetItems = r[2]; });
+}
+function askArchiveTx(id) {
+  if (!state.archiveReady) { toast('Kolom "Arsip" belum ada di TABUNGAN BERSAMA (M5). Lihat SETUP.md langkah 11.', true); return; }
+  closeModal();
+  confirmSheet('Hapus transaksi?', 'Transaksi ini diarsipkan: jumlahnya dinolkan sehingga saldo dan total dibayar ikut terkoreksi, tetapi nominal asli tersimpan dan bisa dipulihkan.', 'Hapus (arsipkan)',
+    function () { runAction('apiArchiveTransaction', { transactionId: id }, 'Transaksi diarsipkan.', reloadTx); });
+}
+function restoreTx(id) { runAction('apiRestoreTransaction', { transactionId: id }, 'Transaksi dipulihkan.', reloadTx); }
+function askDeleteItem(id, event) {
+  closeModal();
+  confirmSheet('Hapus item budget?', 'Item dikosongkan permanen dan slotnya bisa dipakai lagi. Hanya berhasil bila belum ada pembayaran atau transaksi yang terkait.', 'Hapus permanen',
+    function () { runAction('apiDeleteBudgetItem', { itemId: id, event: event }, 'Item dihapus.', function () {
+      return Promise.all([api('apiGetBudgetItems', null), api('apiGetDashboard', null)]).then(function (r) { state.budgetItems = r[0]; state.dashboard = r[1]; }); }); });
+}
+function askDeletePlan(id) {
+  closeModal();
+  confirmSheet('Hapus agenda?', 'Agenda dihapus permanen dan slotnya bisa dipakai lagi.', 'Hapus permanen',
+    function () { runAction('apiDeletePlanning', { agendaId: id }, 'Agenda dihapus.', function () {
+      return api('apiGetPlannings', { limit: 200 }).then(function (r) { state.plannings = r; }); }); });
+}
+
+/* ======================= MODAL ENGINE ======================= */
+function openModal(title, bodyHtml) {
+  document.getElementById('modalTitle').textContent = title;
+  document.getElementById('modalBody').innerHTML = bodyHtml;
+  document.getElementById('modalOverlay').classList.add('show');
+}
+function closeModal() { document.getElementById('modalOverlay').classList.remove('show'); }
+function fieldError(id, msg) {
+  var f = document.getElementById(id).closest('.field');
+  f.classList.add('has-err');
+  f.querySelector('.err').textContent = msg;
+}
+function clearFieldErrors(formEl) {
+  formEl.querySelectorAll('.field').forEach(function (f) { f.classList.remove('has-err'); });
+}
+
+/* ---------- FAB routes to the form for the current tab ---------- */
+function onFabClick() {
+  if (currentTab === 'transaksi') openTransactionForm(null);
+  else if (currentTab === 'budget') openBudgetForm(null, budgetFilter);
+  else if (currentTab === 'planning') openPlanningForm(null);
+  else if (currentTab === 'more') openExtraForm(exState.section, null);
+  else openModal('Tambah baru', '<div class="btnrow" style="flex-direction:column"><button class="btn" onclick="closeModal();openTransactionForm(null)">Transaksi</button><button class="btn secondary" onclick="closeModal();openBudgetForm(null,budgetFilter)">Item Budget</button><button class="btn secondary" onclick="closeModal();openPlanningForm(null)">Agenda</button></div>');
+}
+
+/* ======================= TRANSAKSI FORM ======================= */
+function openTransactionForm(transactionId, preset) {
+  var existing = transactionId ? state.transactions.find(function (t) { return t.transactionId === transactionId; }) : null;
+  var e = state.enums;
+  var itemOptions = '<option value="">(tidak terhubung item)</option>' + state.budgetItems.map(function (i) {
+    return '<option value="' + i.itemId + '"' + ((existing && existing.itemId === i.itemId) || (!existing && preset && preset.itemId === i.itemId) ? ' selected' : '') + '>' + esc(i.itemId) + ' - ' + esc(i.name) + '</option>';
+  }).join('');
+  var body =
+    '<div class="field"><label>Tanggal</label><input type="date" id="f-date" value="' + (existing ? toDateInputValue(existing.date) : toDateInputValue(new Date())) + '"><div class="err"></div></div>' +
+    '<div class="field"><label>Jenis</label><select id="f-type" onchange="onTxTypeChange()">' +
+    e.transactionType.map(function (t) { return '<option value="' + t + '"' + (existing && existing.type === t ? ' selected' : '') + '>' + t + '</option>'; }).join('') +
+    '</select><div class="err"></div></div>' +
+    '<div class="field"><label>Akun</label><select id="f-account"></select><div class="err"></div></div>' +
+    '<div class="field"><label>Acara</label><select id="f-event">' +
+    e.event.map(function (v) { return '<option value="' + v + '"' + ((existing && existing.event === v) || (!existing && preset && preset.event === v) ? ' selected' : '') + '>' + v + '</option>'; }).join('') +
+    '</select></div>' +
+    '<div class="field"><label>Kategori</label><select id="f-category"></select><div class="err"></div></div>' +
+    (existing ? '' : '<div class="field"><label>Terhubung Item Budget (opsional, hanya Pengeluaran)</label><select id="f-itemId" onchange="onTxItemChange()">' + itemOptions + '</select></div>') +
+    methodField(existing) + '<div class="field"><label>Jumlah (Rp)</label><input type="number" id="f-amount" inputmode="numeric" value="' + (existing ? existing.amount : '') + '"><div class="err"></div></div>' +
+    '<div class="field"><label>Keterangan</label><input type="text" id="f-description" value="' + (existing ? esc(existing.description) : '') + '"></div>' +
+    (existing && existing.itemId ? '<p class="muted-small">Terhubung ke item ' + esc(existing.itemId) + '. Jenis tidak bisa diubah dari Pengeluaran selama masih terhubung.</p>' : '') +
+    (existing ? '<button class="btn danger" style="margin-bottom:10px" onclick="askArchiveTx(\''+existing.transactionId+'\')">Hapus transaksi</button>' : '') + '<div class="btnrow"><button class="btn secondary" onclick="closeModal()">Batal</button><button class="btn" id="btnSaveTx">Simpan</button></div>';
+  openModal(existing ? 'Ubah Transaksi' : 'Tambah Transaksi', body);
+  onTxTypeChange(existing);
+  if (preset) onTxItemChange();
+  document.getElementById('btnSaveTx').onclick = function () { submitTransactionForm(existing); };
+  if (existing && existing.itemId) document.getElementById('f-type').disabled = true;
+}
+function onTxTypeChange(existing) {
+  var type = document.getElementById('f-type').value;
+  var e = state.enums;
+  var accSel = document.getElementById('f-account');
+  var catSel = document.getElementById('f-category');
+  var prevAcc = existing ? existing.account : null;
+  var prevCat = existing ? existing.category : null;
+  if (type === 'Setoran') {
+    accSel.innerHTML = ['Pria', 'Wanita'].map(function (a) { return '<option value="' + a + '"' + (prevAcc === a ? ' selected' : '') + '>' + a + '</option>'; }).join('');
+    accSel.disabled = false;
+    catSel.innerHTML = '<option value="Setoran Tabungan" selected>Setoran Tabungan</option>';
+    catSel.disabled = true;
+  } else {
+    accSel.innerHTML = '<option value="Bersama" selected>Bersama</option>';
+    accSel.disabled = true;
+    var cats = e.paymentCategory.filter(function (c) { return c !== 'Setoran Tabungan'; });
+    catSel.innerHTML = cats.map(function (c) { return '<option value="' + c + '"' + (prevCat === c ? ' selected' : '') + '>' + c + '</option>'; }).join('');
+    catSel.disabled = false;
+  }
+}
+function onTxItemChange() {
+  var itemSel = document.getElementById('f-itemId');
+  if (itemSel.value) { document.getElementById('f-type').value = 'Pengeluaran'; document.getElementById('f-type').disabled = true; onTxTypeChange(); }
+  else { document.getElementById('f-type').disabled = false; }
+}
+function submitTransactionForm(existing) {
+  var form = document.getElementById('modalBody');
+  clearFieldErrors(form);
+  var payload = {
+    date: document.getElementById('f-date').value,
+    type: document.getElementById('f-type').value,
+    account: document.getElementById('f-account').value,
+    event: document.getElementById('f-event').value,
+    category: document.getElementById('f-category').value,
+    amount: Number(document.getElementById('f-amount').value),
+    description: document.getElementById('f-description').value,
+    method: document.getElementById('f-method') ? document.getElementById('f-method').value : undefined
+  };
+  if (!payload.date) { fieldError('f-date', 'Tanggal wajib diisi.'); return; }
+  if (!payload.amount || payload.amount <= 0) { fieldError('f-amount', 'Jumlah harus lebih dari nol.'); return; }
+  if (existing) payload.transactionId = existing.transactionId;
+  else { var itemSel = document.getElementById('f-itemId'); if (itemSel && itemSel.value) payload.itemId = itemSel.value; }
+  var btn = document.getElementById('btnSaveTx');
+  btn.disabled = true; btn.textContent = 'Menyimpan...';
+  var call = existing ? api('apiUpdateTransaction', payload) : api('apiCreateTransaction', payload);
+  call.then(function () {
+    return Promise.all([api('apiGetTransactions', { limit: 300 }), api('apiGetDashboard', null), api('apiGetBudgetItems', null)]);
+  }).then(function (r) {
+    state.transactions = r[0]; state.dashboard = r[1]; state.budgetItems = r[2];
+    closeModal(); renderTransaksi(); renderDashboard(); renderBudget();
+    toast(existing ? 'Transaksi diperbarui.' : 'Transaksi ditambahkan.');
+  }).catch(function (err) {
+    btn.disabled = false; btn.textContent = 'Simpan';
+    toast(err, true);
+  });
+}
+
+/* ======================= BUDGET FORM ======================= */
+function openBudgetForm(itemId, defaultEvent) {
+  var existing = itemId ? state.budgetItems.find(function (i) { return i.itemId === itemId; }) : null;
+  var body =
+    '<div class="field"><label>Acara</label><select id="f-event"' + (existing ? ' disabled' : '') + '>' +
+    state.budgetItemEvents.map(function (v) { return '<option value="' + v + '"' + ((existing ? existing.event : defaultEvent) === v ? ' selected' : '') + '>' + v + '</option>'; }).join('') +
+    '</select>' + (existing ? '<p class="muted-small">Acara tidak bisa diubah karena menentukan sheet data.</p>' : '') + '</div>' +
+    '<div class="field"><label>Nama Item</label><input type="text" id="f-name" value="' + (existing ? esc(existing.name) : '') + '"><div class="err"></div></div>' +
+    '<div class="field"><label>Estimasi (Rp)</label><input type="number" id="f-estimate" value="' + (existing ? existing.estimate : '') + '"><div class="err"></div></div>' +
+    '<div class="field"><label>Harga Deal (Rp, opsional)</label><input type="number" id="f-dealPrice" value="' + (existing && existing.dealPrice ? existing.dealPrice : '') + '"></div>' +
+    stageField(existing, defaultEvent) + '<div class="field"><label>Vendor</label><input type="text" id="f-vendor" value="' + (existing ? esc(existing.vendor) : '') + '"></div>' +
+    '<div class="field"><label>Catatan</label><input type="text" id="f-notes" value="' + (existing ? esc(existing.notes) : '') + '"></div>' +
+    (existing ? '<p class="muted-small">Komitmen (' + fmtIDR(existing.commitment) + '), Total Dibayar (' + fmtIDR(existing.paid) + ') dan Kekurangan dihitung otomatis oleh rumus workbook, tidak bisa diubah di sini.</p>' : '') +
+    itemExtras(existing) + (existing ? '<button class="btn danger" style="margin-bottom:10px" onclick="askDeleteItem(\''+existing.itemId+'\',\''+existing.event+'\')">Hapus item</button>' : '') + '<div class="btnrow"><button class="btn secondary" onclick="closeModal()">Batal</button><button class="btn" id="btnSaveBudget">Simpan</button></div>';
+  openModal(existing ? 'Ubah Item Budget' : 'Tambah Item Budget', body);
+  document.getElementById('btnSaveBudget').onclick = function () { submitBudgetForm(existing); };
+}
+function submitBudgetForm(existing) {
+  var form = document.getElementById('modalBody');
+  clearFieldErrors(form);
+  var name = document.getElementById('f-name').value.trim();
+  var estimate = document.getElementById('f-estimate').value;
+  if (!name) { fieldError('f-name', 'Nama item wajib diisi.'); return; }
+  if (estimate === '' || Number(estimate) < 0) { fieldError('f-estimate', 'Estimasi harus angka 0 atau lebih.'); return; }
+  var payload = {
+    event: document.getElementById('f-event').value,
+    name: name,
+    estimate: Number(estimate),
+    dealPrice: document.getElementById('f-dealPrice').value === '' ? '' : Number(document.getElementById('f-dealPrice').value),
+    vendor: document.getElementById('f-vendor').value,
+    notes: document.getElementById('f-notes').value,
+    stage: document.getElementById('f-stage') ? document.getElementById('f-stage').value : undefined
+  };
+  if (existing) payload.itemId = existing.itemId;
+  var btn = document.getElementById('btnSaveBudget');
+  btn.disabled = true; btn.textContent = 'Menyimpan...';
+  var call = existing ? api('apiUpdateBudgetItem', payload) : api('apiCreateBudgetItem', payload);
+  call.then(function () {
+    return Promise.all([api('apiGetBudgetItems', null), api('apiGetDashboard', null)]);
+  }).then(function (r) {
+    state.budgetItems = r[0]; state.dashboard = r[1];
+    closeModal(); renderBudget(); renderDashboard();
+    toast(existing ? 'Item diperbarui.' : 'Item ditambahkan.');
+  }).catch(function (err) {
+    btn.disabled = false; btn.textContent = 'Simpan';
+    toast(err, true);
+  });
+}
+
+/* ======================= PLANNING FORM ======================= */
+function openPlanningForm(agendaId) {
+  var existing = agendaId ? state.plannings.find(function (p) { return p.agendaId === agendaId; }) : null;
+  var e = state.enums;
+  var body =
+    '<div class="field"><label>Tanggal</label><input type="date" id="f-date" value="' + (existing ? toDateInputValue(existing.date) : toDateInputValue(new Date())) + '"><div class="err"></div></div>' +
+    '<div class="field"><label>Jenis Agenda</label><select id="f-type">' +
+    e.agendaType.map(function (t) { return '<option value="' + t + '"' + (existing && existing.type === t ? ' selected' : '') + '>' + t + '</option>'; }).join('') +
+    '</select></div>' +
+    '<div class="field"><label>Acara</label><select id="f-event">' +
+    e.event.map(function (v) { return '<option value="' + v + '"' + (existing && existing.event === v ? ' selected' : '') + '>' + v + '</option>'; }).join('') +
+    '</select></div>' +
+    '<div class="field"><label>Detail</label><input type="text" id="f-detail" value="' + (existing ? esc(existing.detail) : '') + '"><div class="err"></div></div>' +
+    '<div class="field"><label>Estimasi (Rp, opsional)</label><input type="number" id="f-estimate" value="' + (existing && existing.estimate ? existing.estimate : '') + '"></div>' +
+    '<div class="field"><label>Status</label><select id="f-status">' +
+    e.agendaStatus.map(function (s) { return '<option value="' + s + '"' + ((existing ? existing.status : 'Rencana') === s ? ' selected' : '') + '>' + s + '</option>'; }).join('') +
+    '</select></div>' +
+    '<div class="field"><label>PIC</label><input type="text" id="f-pic" value="' + (existing ? esc(existing.pic) : '') + '"></div>' +
+    '<div class="field"><label>Vendor / Kontak</label><input type="text" id="f-vendor" value="' + (existing ? esc(existing.vendor) : '') + '"></div>' +
+    '<div class="field"><label>Catatan</label><input type="text" id="f-notes" value="' + (existing ? esc(existing.notes) : '') + '"></div>' +
+    (existing ? '<button class="btn danger" style="margin-bottom:10px" onclick="askDeletePlan(\''+existing.agendaId+'\')">Hapus agenda</button>' : '') + '<div class="btnrow"><button class="btn secondary" onclick="closeModal()">Batal</button><button class="btn" id="btnSavePlan">Simpan</button></div>';
+  openModal(existing ? 'Ubah Agenda' : 'Tambah Agenda', body);
+  document.getElementById('btnSavePlan').onclick = function () { submitPlanningForm(existing); };
+}
+function submitPlanningForm(existing) {
+  var form = document.getElementById('modalBody');
+  clearFieldErrors(form);
+  var detail = document.getElementById('f-detail').value.trim();
+  var date = document.getElementById('f-date').value;
+  if (!date) { fieldError('f-date', 'Tanggal wajib diisi.'); return; }
+  if (!detail) { fieldError('f-detail', 'Detail agenda wajib diisi.'); return; }
+  var payload = {
+    date: date,
+    type: document.getElementById('f-type').value,
+    event: document.getElementById('f-event').value,
+    detail: detail,
+    estimate: document.getElementById('f-estimate').value === '' ? 0 : Number(document.getElementById('f-estimate').value),
+    status: document.getElementById('f-status').value,
+    pic: document.getElementById('f-pic').value,
+    vendor: document.getElementById('f-vendor').value,
+    notes: document.getElementById('f-notes').value
+  };
+  if (existing) payload.agendaId = existing.agendaId;
+  var btn = document.getElementById('btnSavePlan');
+  btn.disabled = true; btn.textContent = 'Menyimpan...';
+  var call = existing ? api('apiUpdatePlanning', payload) : api('apiCreatePlanning', payload);
+  call.then(function () { return api('apiGetPlannings', { limit: 200 }); })
+    .then(function (r) {
+      state.plannings = r;
+      closeModal(); renderPlanning();
+      toast(existing ? 'Agenda diperbarui.' : 'Agenda ditambahkan.');
+    }).catch(function (err) {
+      btn.disabled = false; btn.textContent = 'Simpan';
+      toast(err, true);
+    });
+}
+
+window.addEventListener('load', function () { paintIcons(); init(); });
+</script>
